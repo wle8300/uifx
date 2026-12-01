@@ -1,6 +1,6 @@
 ### <img src="logo.png" alt="uifx" width="200" style="display: inline;" />
 
-__uifx__ is a lightweight library for playing UI sound effects on the web.
+# __uifx__ is a zero-dependency, ultra-performant JavaScript library for playing UI sound effects for the web.
 
 <br/>
 
@@ -63,4 +63,4 @@ bell.setVolume(0.5).play()
 - **SSR safe:** Safe to instantiate at module scope in Next.js, Remix, and other server-rendered environments.
 - **CORS note:** Because audio files are preloaded with `fetch()`, cross-origin audio URLs must be served with `Access-Control-Allow-Origin` headers. Packaging your audio assets locally with your app bundler is recommended.
 
-Zero runtime dependencies. Works out of the box with both plain JavaScript (ESM & CommonJS) and TypeScript.
+
