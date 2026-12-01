@@ -1,15 +1,26 @@
-declare module 'uifx' {
-
-  type config = {
+interface UIfxConfig {
     volume?: number;
     throttleMs?: number;
-  };
-
-  export default class UIFx {
-
-    constructor(file: string, config?: config);
-
-    play: (volume?: number) => UIFx;
-    setVolume: (volume: number) => UIFx;
-  }
+    interrupt?: boolean;
+    onError?: (error: Error) => void;
 }
+declare class UIfx {
+    readonly file: string;
+    volume: number;
+    readonly throttleMs: number;
+    readonly interrupt: boolean;
+    private readonly onError?;
+    private lastPlayedAt;
+    private activePlayback;
+    private playSequence;
+    constructor(file: string, config?: UIfxConfig);
+    play: (volume?: number) => this;
+    setVolume: (volume: number) => this;
+    private startBuffer;
+    private stopActivePlayback;
+    private reportError;
+}
+type UIFx = UIfx;
+
+export { UIfx, UIfx as default };
+export type { UIFx, UIfxConfig };
