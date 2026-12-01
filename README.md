@@ -1,6 +1,6 @@
 ### <img src="logo.png" alt="uifx" width="200" style="display: inline;" />
 
-### __uifx__ is a zero-dependency, ultra-performant JavaScript library for playing UI sound effects for the web.
+### __uifx__ is a zero-dependency JavaScript library for playing soundfx on the web.
 
 <br/>
 
