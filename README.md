@@ -13,7 +13,7 @@ https://wle8300.github.io/uifx-demo/
 ### Usage
 
 ```shell
-npm install --save uifx
+npm install uifx
 ```
 
 ```js
@@ -58,7 +58,7 @@ bell.setVolume(0.5).play()
 
 `UIfx` uses the [Web Audio API](https://developer.mozilla.org/en-US/docs/Web/API/Web_Audio_API) (`AudioContext`, `AudioBufferSourceNode`, and `GainNode`):
 
-- **Decode once, play from memory:** Audio bytes are fetched once during construction, decoded into an in-memory `AudioBuffer`, and started synchronously on click without touching the DOM or re-requesting over the network.
+- **Decode once, play from memory:** Audio bytes are fetched once during construction, eagerly decoded into an in-memory `AudioBuffer`, and started synchronously on click without touching the DOM or re-requesting over the network. Leading encoder silence (such as MP3 padding) is trimmed automatically at decode time.
 - **Mobile & Safari friendly:** Unlocks a single shared `AudioContext` on user interaction, supports real volume control on iOS Safari via `GainNode`, and respects the iOS hardware silent switch.
 - **SSR safe:** Safe to instantiate at module scope in Next.js, Remix, and other server-rendered environments.
 - **CORS note:** Because audio files are preloaded with `fetch()`, cross-origin audio URLs must be served with `Access-Control-Allow-Origin` headers. Packaging your audio assets locally with your app bundler is recommended.
