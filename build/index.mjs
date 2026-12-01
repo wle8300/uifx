@@ -1,6 +1,10 @@
 // src/engine.ts
 var GESTURE_EVENTS = ["pointerdown", "touchstart", "keydown"];
+var SILENCE_THRESHOLD = 1e-4;
+var MAX_TRIM_SECONDS = 0.1;
+var OFFLINE_DECODE_SAMPLE_RATE = 48e3;
 var sharedContext = null;
+var offlineDecodeContext = null;
 var gestureListenersAttached = false;
 var detachGestureListeners = null;
 var rawBufferCache = /* @__PURE__ */ new Map();
@@ -16,6 +20,25 @@ function getAudioContextConstructor() {
   const win = window;
   return win.AudioContext ?? win.webkitAudioContext;
 }
+function getOrCreateOfflineDecodeContext() {
+  if (offlineDecodeContext) {
+    return offlineDecodeContext;
+  }
+  if (!isBrowser()) {
+    return null;
+  }
+  const win = window;
+  const OfflineCtor = win.OfflineAudioContext ?? win.webkitOfflineAudioContext;
+  if (!OfflineCtor) {
+    return null;
+  }
+  try {
+    offlineDecodeContext = new OfflineCtor(1, 1, OFFLINE_DECODE_SAMPLE_RATE);
+    return offlineDecodeContext;
+  } catch {
+    return null;
+  }
+}
 function getOrCreateAudioContext() {
   if (sharedContext && sharedContext.state !== "closed") {
     return sharedContext;
@@ -24,7 +47,11 @@ function getOrCreateAudioContext() {
   if (!Ctor) {
     return null;
   }
-  sharedContext = new Ctor();
+  try {
+    sharedContext = new Ctor({ latencyHint: "interactive" });
+  } catch {
+    sharedContext = new Ctor();
+  }
   return sharedContext;
 }
 function resumeAudioContext(ctx) {
@@ -67,6 +94,11 @@ function preloadAudioBytes(file) {
       );
     }
     return response.arrayBuffer();
+  }).catch((err) => {
+    if (rawBufferCache.get(file) === request) {
+      rawBufferCache.delete(file);
+    }
+    throw err;
   });
   request.catch(() => {
   });
@@ -100,6 +132,33 @@ function decodeAudioDataCompat(ctx, bytes) {
   }
   return callbackPromise;
 }
+function computeLeadingSilenceOffset(buffer) {
+  if (typeof buffer.getChannelData !== "function" || buffer.numberOfChannels <= 0 || buffer.sampleRate <= 0 || buffer.length <= 0) {
+    return 0;
+  }
+  const maxSamples = Math.min(
+    buffer.length,
+    Math.floor(buffer.sampleRate * MAX_TRIM_SECONDS)
+  );
+  let earliest = maxSamples;
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const data = buffer.getChannelData(ch);
+    const limit = Math.min(earliest, data.length);
+    for (let i = 0; i < limit; i++) {
+      if (Math.abs(data[i]) > SILENCE_THRESHOLD) {
+        earliest = i;
+        break;
+      }
+    }
+    if (earliest === 0) {
+      return 0;
+    }
+  }
+  if (earliest >= maxSamples || earliest <= 1) {
+    return 0;
+  }
+  return earliest / buffer.sampleRate;
+}
 function getResolvedBuffer(file) {
   return resolvedBufferCache.get(file);
 }
@@ -119,8 +178,19 @@ function loadAndDecodeAudio(file, ctx) {
     );
   }
   const decodePromise = bytesPromise.then((bytes) => decodeAudioDataCompat(ctx, bytes)).then((audioBuffer) => {
-    resolvedBufferCache.set(file, audioBuffer);
-    return audioBuffer;
+    const entry = {
+      buffer: audioBuffer,
+      trimOffset: computeLeadingSilenceOffset(audioBuffer)
+    };
+    resolvedBufferCache.set(file, entry);
+    rawBufferCache.delete(file);
+    decodedBufferCache.delete(file);
+    return entry;
+  }).catch((err) => {
+    if (decodedBufferCache.get(file) === decodePromise) {
+      decodedBufferCache.delete(file);
+    }
+    throw err;
   });
   decodePromise.catch(() => {
   });
@@ -131,10 +201,20 @@ function registerPreload(file) {
   if (!isBrowser()) {
     return;
   }
+  if (resolvedBufferCache.has(file)) {
+    if (!sharedContext || sharedContext.state === "closed") {
+      ensureGestureUnlockRegistered();
+    }
+    return;
+  }
   preloadAudioBytes(file);
   if (sharedContext && sharedContext.state !== "closed") {
     loadAndDecodeAudio(file, sharedContext);
     return;
+  }
+  const offlineCtx = getOrCreateOfflineDecodeContext();
+  if (offlineCtx) {
+    loadAndDecodeAudio(file, offlineCtx);
   }
   ensureGestureUnlockRegistered();
 }
@@ -151,7 +231,9 @@ function ensureGestureUnlockRegistered() {
     }
     resumeAudioContext(ctx);
     for (const file of rawBufferCache.keys()) {
-      loadAndDecodeAudio(file, ctx);
+      if (!resolvedBufferCache.has(file)) {
+        loadAndDecodeAudio(file, ctx);
+      }
     }
   };
   const cleanup = () => {
@@ -180,6 +262,12 @@ var THROTTLE_ERROR = '"throttleMs" must be a number greater than or equal to zer
 var INTERRUPT_ERROR = '"interrupt" must be a boolean';
 var ON_ERROR_ERROR = '"onError" must be a function';
 var ANTI_CLICK_RAMP_SECONDS = 5e-3;
+function nowMs() {
+  if (typeof performance !== "undefined" && typeof performance.now === "function") {
+    return performance.now();
+  }
+  return Date.now();
+}
 function validateURI(file) {
   if (typeof file !== "string" || file.trim().length === 0) {
     throw new Error(URI_ERROR);
@@ -229,11 +317,12 @@ var UIfx = class {
   constructor(file, config) {
     this.lastPlayedAt = -Infinity;
     this.activePlayback = null;
+    this.instanceGain = null;
     this.playSequence = 0;
     this.play = (volume) => {
       const targetVolume = validateOptionalVolume(volume, this.volume);
       if (this.throttleMs > 0) {
-        const now = Date.now();
+        const now = nowMs();
         if (now - this.lastPlayedAt < this.throttleMs) {
           return this;
         }
@@ -254,16 +343,19 @@ var UIfx = class {
       if (this.interrupt) {
         this.stopActivePlayback();
       }
-      const cachedBuffer = getResolvedBuffer(this.file);
-      if (cachedBuffer) {
-        this.startBuffer(ctx, cachedBuffer, targetVolume);
+      if (targetVolume === 0) {
         return this;
       }
-      loadAndDecodeAudio(this.file, ctx).then((audioBuffer) => {
+      const cachedEntry = getResolvedBuffer(this.file);
+      if (cachedEntry) {
+        this.startBuffer(ctx, cachedEntry, targetVolume);
+        return this;
+      }
+      loadAndDecodeAudio(this.file, ctx).then((entry) => {
         if (this.interrupt && seq !== this.playSequence) {
           return;
         }
-        this.startBuffer(ctx, audioBuffer, targetVolume);
+        this.startBuffer(ctx, entry, targetVolume);
       }).catch((err) => {
         this.reportError(
           err instanceof Error ? err : new Error(`Had a problem playing file: ${this.file}`)
@@ -273,6 +365,9 @@ var UIfx = class {
     };
     this.setVolume = (volume) => {
       this.volume = validateRequiredVolume(volume);
+      if (this.instanceGain) {
+        this.instanceGain.node.gain.value = this.volume;
+      }
       return this;
     };
     this.file = validateURI(file);
@@ -282,39 +377,68 @@ var UIfx = class {
     this.onError = validateOnError(config?.onError);
     registerPreload(this.file);
   }
-  startBuffer(ctx, buffer, playbackVolume) {
+  getInstanceGainNode(ctx) {
+    if (this.instanceGain && this.instanceGain.context === ctx) {
+      this.instanceGain.node.gain.value = this.volume;
+      return this.instanceGain.node;
+    }
+    const node = ctx.createGain();
+    node.gain.value = this.volume;
+    node.connect(ctx.destination);
+    this.instanceGain = { node, context: ctx };
+    return node;
+  }
+  startBuffer(ctx, entry, playbackVolume) {
+    if (playbackVolume === 0) {
+      return;
+    }
     try {
       if (this.interrupt) {
         this.stopActivePlayback();
       }
       const source = ctx.createBufferSource();
-      const gainNode = ctx.createGain();
-      source.buffer = buffer;
-      gainNode.gain.value = playbackVolume;
-      source.connect(gainNode);
-      gainNode.connect(ctx.destination);
-      const playbackRecord = {
-        source,
-        gainNode,
-        context: ctx
-      };
-      if (this.interrupt) {
-        this.activePlayback = playbackRecord;
+      source.buffer = entry.buffer;
+      let dedicatedGain = null;
+      let playbackRecord = null;
+      if (!this.interrupt && playbackVolume === 1) {
+        source.connect(ctx.destination);
+      } else if (!this.interrupt && playbackVolume === this.volume) {
+        const sharedGain = this.getInstanceGainNode(ctx);
+        source.connect(sharedGain);
+      } else {
+        dedicatedGain = ctx.createGain();
+        dedicatedGain.gain.value = playbackVolume;
+        source.connect(dedicatedGain);
+        dedicatedGain.connect(ctx.destination);
+        if (this.interrupt) {
+          playbackRecord = {
+            source,
+            gainNode: dedicatedGain,
+            context: ctx
+          };
+          this.activePlayback = playbackRecord;
+        }
       }
       source.onended = () => {
-        if (this.activePlayback === playbackRecord) {
+        if (playbackRecord && this.activePlayback === playbackRecord) {
           this.activePlayback = null;
         }
         try {
           source.disconnect();
         } catch {
         }
-        try {
-          gainNode.disconnect();
-        } catch {
+        if (dedicatedGain) {
+          try {
+            dedicatedGain.disconnect();
+          } catch {
+          }
         }
       };
-      source.start(0);
+      if (entry.trimOffset > 0) {
+        source.start(0, entry.trimOffset);
+      } else {
+        source.start(0);
+      }
     } catch (err) {
       this.reportError(
         err instanceof Error ? err : new Error(`Had a problem playing file: ${this.file}`)

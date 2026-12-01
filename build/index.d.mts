@@ -12,10 +12,12 @@ declare class UIfx {
     private readonly onError?;
     private lastPlayedAt;
     private activePlayback;
+    private instanceGain;
     private playSequence;
     constructor(file: string, config?: UIfxConfig);
     play: (volume?: number) => this;
     setVolume: (volume: number) => this;
+    private getInstanceGainNode;
     private startBuffer;
     private stopActivePlayback;
     private reportError;

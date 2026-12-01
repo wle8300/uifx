@@ -1,4 +1,5 @@
 import {
+  type DecodedAudioEntry,
   getOrCreateAudioContext,
   getResolvedBuffer,
   isBrowser,
@@ -20,12 +21,27 @@ interface ActivePlayback {
   context: AudioContext;
 }
 
+interface InstanceGain {
+  node: GainNode;
+  context: AudioContext;
+}
+
 const URI_ERROR = 'Requires valid URI path for "file"';
 const VOLUME_ERROR = '"Volume" must be a number between 0.0 and 1.0';
 const THROTTLE_ERROR = '"throttleMs" must be a number greater than or equal to zero';
 const INTERRUPT_ERROR = '"interrupt" must be a boolean';
 const ON_ERROR_ERROR = '"onError" must be a function';
 const ANTI_CLICK_RAMP_SECONDS = 0.005;
+
+function nowMs(): number {
+  if (
+    typeof performance !== "undefined" &&
+    typeof performance.now === "function"
+  ) {
+    return performance.now();
+  }
+  return Date.now();
+}
 
 function validateURI(file: unknown): string {
   if (typeof file !== "string" || file.trim().length === 0) {
@@ -98,6 +114,7 @@ export class UIfx {
   private readonly onError?: (error: Error) => void;
   private lastPlayedAt = -Infinity;
   private activePlayback: ActivePlayback | null = null;
+  private instanceGain: InstanceGain | null = null;
   private playSequence = 0;
 
   constructor(file: string, config?: UIfxConfig) {
@@ -114,7 +131,7 @@ export class UIfx {
     const targetVolume = validateOptionalVolume(volume, this.volume);
 
     if (this.throttleMs > 0) {
-      const now = Date.now();
+      const now = nowMs();
       if (now - this.lastPlayedAt < this.throttleMs) {
         return this;
       }
@@ -142,18 +159,23 @@ export class UIfx {
       this.stopActivePlayback();
     }
 
-    const cachedBuffer = getResolvedBuffer(this.file);
-    if (cachedBuffer) {
-      this.startBuffer(ctx, cachedBuffer, targetVolume);
+    // Short-circuit muted playback without allocating audio graph nodes.
+    if (targetVolume === 0) {
+      return this;
+    }
+
+    const cachedEntry = getResolvedBuffer(this.file);
+    if (cachedEntry) {
+      this.startBuffer(ctx, cachedEntry, targetVolume);
       return this;
     }
 
     loadAndDecodeAudio(this.file, ctx)
-      .then(audioBuffer => {
+      .then(entry => {
         if (this.interrupt && seq !== this.playSequence) {
           return;
         }
-        this.startBuffer(ctx, audioBuffer, targetVolume);
+        this.startBuffer(ctx, entry, targetVolume);
       })
       .catch(err => {
         this.reportError(
@@ -168,40 +190,71 @@ export class UIfx {
 
   public setVolume = (volume: number): this => {
     this.volume = validateRequiredVolume(volume);
+    if (this.instanceGain) {
+      this.instanceGain.node.gain.value = this.volume;
+    }
     return this;
   };
 
+  private getInstanceGainNode(ctx: AudioContext): GainNode {
+    if (this.instanceGain && this.instanceGain.context === ctx) {
+      this.instanceGain.node.gain.value = this.volume;
+      return this.instanceGain.node;
+    }
+
+    const node = ctx.createGain();
+    node.gain.value = this.volume;
+    node.connect(ctx.destination);
+    this.instanceGain = { node, context: ctx };
+    return node;
+  }
+
   private startBuffer(
     ctx: AudioContext,
-    buffer: AudioBuffer,
+    entry: DecodedAudioEntry,
     playbackVolume: number
   ): void {
+    if (playbackVolume === 0) {
+      return;
+    }
+
     try {
       if (this.interrupt) {
         this.stopActivePlayback();
       }
 
       const source = ctx.createBufferSource();
-      const gainNode = ctx.createGain();
+      source.buffer = entry.buffer;
 
-      source.buffer = buffer;
-      gainNode.gain.value = playbackVolume;
+      let dedicatedGain: GainNode | null = null;
+      let playbackRecord: ActivePlayback | null = null;
 
-      source.connect(gainNode);
-      gainNode.connect(ctx.destination);
+      if (!this.interrupt && playbackVolume === 1) {
+        // Unity gain with no interrupt ramp: bypass GainNode completely.
+        source.connect(ctx.destination);
+      } else if (!this.interrupt && playbackVolume === this.volume) {
+        // Reuse a single persistent GainNode for default-volume overlapping plays.
+        const sharedGain = this.getInstanceGainNode(ctx);
+        source.connect(sharedGain);
+      } else {
+        // Per-play GainNode for temporary volume overrides or interrupt ramp-downs.
+        dedicatedGain = ctx.createGain();
+        dedicatedGain.gain.value = playbackVolume;
+        source.connect(dedicatedGain);
+        dedicatedGain.connect(ctx.destination);
 
-      const playbackRecord: ActivePlayback = {
-        source,
-        gainNode,
-        context: ctx,
-      };
-
-      if (this.interrupt) {
-        this.activePlayback = playbackRecord;
+        if (this.interrupt) {
+          playbackRecord = {
+            source,
+            gainNode: dedicatedGain,
+            context: ctx,
+          };
+          this.activePlayback = playbackRecord;
+        }
       }
 
       source.onended = () => {
-        if (this.activePlayback === playbackRecord) {
+        if (playbackRecord && this.activePlayback === playbackRecord) {
           this.activePlayback = null;
         }
         try {
@@ -209,14 +262,20 @@ export class UIfx {
         } catch {
           // Ignore if already disconnected
         }
-        try {
-          gainNode.disconnect();
-        } catch {
-          // Ignore if already disconnected
+        if (dedicatedGain) {
+          try {
+            dedicatedGain.disconnect();
+          } catch {
+            // Ignore if already disconnected
+          }
         }
       };
 
-      source.start(0);
+      if (entry.trimOffset > 0) {
+        source.start(0, entry.trimOffset);
+      } else {
+        source.start(0);
+      }
     } catch (err) {
       this.reportError(
         err instanceof Error

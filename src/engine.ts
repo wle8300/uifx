@@ -1,19 +1,31 @@
 type AudioContextConstructor = typeof AudioContext;
+type OfflineAudioContextConstructor = typeof OfflineAudioContext;
 
 interface WindowWithWebkitAudio extends Window {
   AudioContext?: AudioContextConstructor;
   webkitAudioContext?: AudioContextConstructor;
+  OfflineAudioContext?: OfflineAudioContextConstructor;
+  webkitOfflineAudioContext?: OfflineAudioContextConstructor;
+}
+
+export interface DecodedAudioEntry {
+  buffer: AudioBuffer;
+  trimOffset: number;
 }
 
 const GESTURE_EVENTS = ["pointerdown", "touchstart", "keydown"] as const;
+const SILENCE_THRESHOLD = 1e-4;
+const MAX_TRIM_SECONDS = 0.1;
+const OFFLINE_DECODE_SAMPLE_RATE = 48000;
 
 let sharedContext: AudioContext | null = null;
+let offlineDecodeContext: BaseAudioContext | null = null;
 let gestureListenersAttached = false;
 let detachGestureListeners: (() => void) | null = null;
 
 const rawBufferCache = new Map<string, Promise<ArrayBuffer>>();
-const decodedBufferCache = new Map<string, Promise<AudioBuffer>>();
-const resolvedBufferCache = new Map<string, AudioBuffer>();
+const decodedBufferCache = new Map<string, Promise<DecodedAudioEntry>>();
+const resolvedBufferCache = new Map<string, DecodedAudioEntry>();
 
 export function isBrowser(): boolean {
   return typeof window !== "undefined";
@@ -27,6 +39,26 @@ function getAudioContextConstructor(): AudioContextConstructor | undefined {
   return win.AudioContext ?? win.webkitAudioContext;
 }
 
+function getOrCreateOfflineDecodeContext(): BaseAudioContext | null {
+  if (offlineDecodeContext) {
+    return offlineDecodeContext;
+  }
+  if (!isBrowser()) {
+    return null;
+  }
+  const win = window as WindowWithWebkitAudio;
+  const OfflineCtor = win.OfflineAudioContext ?? win.webkitOfflineAudioContext;
+  if (!OfflineCtor) {
+    return null;
+  }
+  try {
+    offlineDecodeContext = new OfflineCtor(1, 1, OFFLINE_DECODE_SAMPLE_RATE);
+    return offlineDecodeContext;
+  } catch {
+    return null;
+  }
+}
+
 export function getOrCreateAudioContext(): AudioContext | null {
   if (sharedContext && sharedContext.state !== "closed") {
     return sharedContext;
@@ -37,7 +69,11 @@ export function getOrCreateAudioContext(): AudioContext | null {
     return null;
   }
 
-  sharedContext = new Ctor();
+  try {
+    sharedContext = new Ctor({ latencyHint: "interactive" });
+  } catch {
+    sharedContext = new Ctor();
+  }
   return sharedContext;
 }
 
@@ -79,14 +115,21 @@ export function preloadAudioBytes(file: string): Promise<ArrayBuffer> | null {
     return existing;
   }
 
-  const request = fetch(file).then(response => {
-    if (!response.ok) {
-      throw new Error(
-        `Failed to load audio file "${file}" (HTTP ${response.status})`
-      );
-    }
-    return response.arrayBuffer();
-  });
+  const request = fetch(file)
+    .then(response => {
+      if (!response.ok) {
+        throw new Error(
+          `Failed to load audio file "${file}" (HTTP ${response.status})`
+        );
+      }
+      return response.arrayBuffer();
+    })
+    .catch(err => {
+      if (rawBufferCache.get(file) === request) {
+        rawBufferCache.delete(file);
+      }
+      throw err;
+    });
 
   // Prevent unhandled promise rejections during background preloading;
   // callers of play() still observe and report any rejection via onError.
@@ -97,7 +140,7 @@ export function preloadAudioBytes(file: string): Promise<ArrayBuffer> | null {
 }
 
 function decodeAudioDataCompat(
-  ctx: AudioContext,
+  ctx: BaseAudioContext,
   bytes: ArrayBuffer
 ): Promise<AudioBuffer> {
   let resolveCb!: (buffer: AudioBuffer) => void;
@@ -136,14 +179,52 @@ function decodeAudioDataCompat(
   return callbackPromise;
 }
 
-export function getResolvedBuffer(file: string): AudioBuffer | undefined {
+function computeLeadingSilenceOffset(buffer: AudioBuffer): number {
+  if (
+    typeof buffer.getChannelData !== "function" ||
+    buffer.numberOfChannels <= 0 ||
+    buffer.sampleRate <= 0 ||
+    buffer.length <= 0
+  ) {
+    return 0;
+  }
+
+  const maxSamples = Math.min(
+    buffer.length,
+    Math.floor(buffer.sampleRate * MAX_TRIM_SECONDS)
+  );
+  let earliest = maxSamples;
+
+  for (let ch = 0; ch < buffer.numberOfChannels; ch++) {
+    const data = buffer.getChannelData(ch);
+    const limit = Math.min(earliest, data.length);
+    for (let i = 0; i < limit; i++) {
+      if (Math.abs(data[i]) > SILENCE_THRESHOLD) {
+        earliest = i;
+        break;
+      }
+    }
+    if (earliest === 0) {
+      return 0;
+    }
+  }
+
+  // If the entire scan window is silent, do not skip into a deliberate pause or silent clip.
+  if (earliest >= maxSamples || earliest <= 1) {
+    return 0;
+  }
+
+  return earliest / buffer.sampleRate;
+}
+
+export function getResolvedBuffer(file: string): DecodedAudioEntry | undefined {
   return resolvedBufferCache.get(file);
 }
 
 export function loadAndDecodeAudio(
   file: string,
-  ctx: AudioContext
-): Promise<AudioBuffer> {
+  ctx: BaseAudioContext
+): Promise<DecodedAudioEntry> {
   const alreadyResolved = resolvedBufferCache.get(file);
   if (alreadyResolved) {
     return Promise.resolve(alreadyResolved);
@@ -164,8 +245,20 @@ export function loadAndDecodeAudio(
   const decodePromise = bytesPromise
     .then(bytes => decodeAudioDataCompat(ctx, bytes))
     .then(audioBuffer => {
-      resolvedBufferCache.set(file, audioBuffer);
-      return audioBuffer;
+      const entry: DecodedAudioEntry = {
+        buffer: audioBuffer,
+        trimOffset: computeLeadingSilenceOffset(audioBuffer),
+      };
+      resolvedBufferCache.set(file, entry);
+      rawBufferCache.delete(file);
+      decodedBufferCache.delete(file);
+      return entry;
+    })
+    .catch(err => {
+      if (decodedBufferCache.get(file) === decodePromise) {
+        decodedBufferCache.delete(file);
+      }
+      throw err;
     });
 
   decodePromise.catch(() => {});
@@ -178,13 +271,28 @@ export function registerPreload(file: string): void {
     return;
   }
 
+  if (resolvedBufferCache.has(file)) {
+    if (!sharedContext || sharedContext.state === "closed") {
+      ensureGestureUnlockRegistered();
+    }
+    return;
+  }
+
   preloadAudioBytes(file);
 
   // If the shared AudioContext has already been created by a previous gesture,
-  // warm the decoded AudioBuffer immediately so the first click on this sound is synchronous.
+  // decode directly on it.
   if (sharedContext && sharedContext.state !== "closed") {
     loadAndDecodeAudio(file, sharedContext);
     return;
+  }
+
+  // Otherwise decode ahead of the first gesture using an OfflineAudioContext so
+  // the AudioBuffer is ready in RAM without opening hardware audio or triggering
+  // browser autoplay warnings.
+  const offlineCtx = getOrCreateOfflineDecodeContext();
+  if (offlineCtx) {
+    loadAndDecodeAudio(file, offlineCtx);
   }
 
   ensureGestureUnlockRegistered();
@@ -210,7 +318,9 @@ function ensureGestureUnlockRegistered(): void {
     resumeAudioContext(ctx);
 
     for (const file of rawBufferCache.keys()) {
-      loadAndDecodeAudio(file, ctx);
+      if (!resolvedBufferCache.has(file)) {
+        loadAndDecodeAudio(file, ctx);
+      }
     }
   };
 
@@ -235,12 +345,25 @@ function ensureGestureUnlockRegistered(): void {
   }
 }
 
+export function getCacheSizesForTests(): {
+  raw: number;
+  decodedInFlight: number;
+  resolved: number;
+} {
+  return {
+    raw: rawBufferCache.size,
+    decodedInFlight: decodedBufferCache.size,
+    resolved: resolvedBufferCache.size,
+  };
+}
+
 export function resetAudioEngineForTests(): void {
   if (detachGestureListeners) {
     detachGestureListeners();
   }
   gestureListenersAttached = false;
   sharedContext = null;
+  offlineDecodeContext = null;
   rawBufferCache.clear();
   decodedBufferCache.clear();
   resolvedBufferCache.clear();
