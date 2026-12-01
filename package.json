@@ -19,7 +19,8 @@
     }
   },
   "files": [
-    "build"
+    "build",
+    "logo.png"
   ],
   "sideEffects": false,
   "keywords": [

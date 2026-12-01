@@ -1,4 +1,4 @@
-### <img src="logo.png" width="50" style="display: inline;" />
+### <img src="logo.png" alt="uifx" width="72" style="display: inline;" />
 
 __uifx__ is a lightweight library for playing UI sound effects on the web.
 
